@@ -453,14 +453,16 @@ class LiveContractTests(unittest.TestCase):
     def test_selected_sha_all_checkouts_and_repository_wide_serialization(self):
         for workflow in (self.build, self.bump):
             for job in workflow["jobs"].values():
-                for step in job["steps"]:
+                # sign-windows calls a reusable workflow and has no steps of its own.
+                for step in job.get("steps", []):
                     if step.get("uses", "").startswith("actions/checkout@"):
                         self.assertEqual(step["with"]["ref"], "${{ github.sha }}")
         self.assertEqual(self.build["concurrency"],
                          {"group": "release-publication", "cancel-in-progress": False})
-        self.assertEqual(set(self.build["jobs"]), {"version", "build-windows", "build-macos"})
+        self.assertEqual(set(self.build["jobs"]), {"version", "build-windows", "sign-windows", "verify-signed-windows", "build-macos"})
         self.assertEqual(self.build["jobs"]["build-windows"]["needs"], "version")
-        self.assertEqual(self.build["jobs"]["build-macos"]["needs"], ["version", "build-windows"])
+        self.assertEqual(self.build["jobs"]["build-macos"]["needs"],
+                         ["version", "build-windows", "sign-windows", "verify-signed-windows"])
 
     def test_native_gates_and_secret_names_preserved(self):
         jobs = self.build["jobs"]
@@ -468,14 +470,15 @@ class LiveContractTests(unittest.TestCase):
         self.assertEqual(jobs["build-macos"]["runs-on"], "macos-latest")
         steps = jobs["build-macos"]["steps"]
         self.assertEqual([s.get("name") for s in steps[1:]], [
-            "download windows binaries", "import Developer ID certificate",
+            "download signed windows binary", "stage verified signed windows binary",
+            "import Developer ID certificate",
             "store notarytool credentials", "build macOS plugin (universal)",
             "verify universal binary", "merge Windows binaries into the bundle",
             "codesign", "package, notarize & staple",
             "recheck and create publication (never replace or roll back)",
         ])
         self.assertFalse(any(s.get("continue-on-error") or s.get("if") == "always()"
-                             for j in jobs.values() for s in j["steps"]))
+                             for j in jobs.values() for s in j.get("steps", [])))
         text = (ROOT / ".github/workflows/release.yml").read_text()
         for command in ('ARCHS="arm64 x86_64"', 'grep -q "arm64"', 'grep -q "x86_64"',
                         "codesign --verify --deep --strict", 'xcrun stapler staple "$DMG_PATH"',
@@ -490,7 +493,8 @@ class LiveContractTests(unittest.TestCase):
         })
         self.assertEqual(self.build["env"],
                          {"PRODUCT_NAME": "Log Event", "MACOS_DEPLOYMENT_TARGET": "11.0"})
-        self.assertEqual(steps[1]["with"]["name"], "windows-binaries")
+        self.assertEqual(steps[1]["with"]["artifact-ids"],
+                         "${{ needs.sign-windows.outputs.signed-artifact-id }}")
 
     def test_preflight_and_final_recheck_wiring(self):
         version_step = self.build["jobs"]["version"]["steps"][-1]
